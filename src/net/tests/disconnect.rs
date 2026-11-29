@@ -59,7 +59,6 @@ impl Fixture {
                     principal: self.peer,
                     active_send_tx,
                     active_conn_id: conn_id,
-                    active_origin: ConnOrigin::Dial,
                     other_conns: Vec::new(),
                 },
             },
@@ -339,8 +338,6 @@ async fn queued_neighbor_reply_survives_sender_handoff() {
         .admit_conn(
             new_sender,
             8,
-            ConnOrigin::Accept,
-            ConnOrigin::Accept,
             fixture.peer,
         );
     assert!(matches!(
@@ -383,8 +380,6 @@ async fn closed_handoff_connection_input_is_rejected_while_current_input_still_w
         .admit_conn(
             new_sender,
             8,
-            ConnOrigin::Dial,
-            ConnOrigin::Dial,
             fixture.peer,
         );
     assert!(matches!(
@@ -431,8 +426,6 @@ async fn retired_handoff_connections_cannot_restore_membership_after_reconnect()
         .admit_conn(
             new_sender,
             8,
-            ConnOrigin::Dial,
-            ConnOrigin::Dial,
             fixture.peer,
         );
     assert!(matches!(

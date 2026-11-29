@@ -853,13 +853,11 @@ impl Actor {
         }
         let (send_tx, send_rx) = mpsc::channel(SEND_QUEUE_CAP);
         let conn_id = conn.stable_id();
-        let preferred_origin = preferred_connection_origin(self.endpoint.id(), peer_id);
-
         let admission = match self.peers.entry(peer_id) {
             Entry::Occupied(mut entry) => {
                 entry
                     .get_mut()
-                    .admit_conn(send_tx, conn_id, origin, preferred_origin, principal)
+                    .admit_conn(send_tx, conn_id, principal)
             }
             Entry::Vacant(entry) => {
                 entry.insert(PeerState {
@@ -869,7 +867,6 @@ impl Actor {
                         principal,
                         active_send_tx: send_tx,
                         active_conn_id: conn_id,
-                        active_origin: origin,
                         other_conns: Vec::new(),
                     },
                 });
@@ -886,19 +883,6 @@ impl Actor {
                     "ignore duplicate handoff of active gossip connection"
                 );
                 return Ok(conn);
-            }
-            PeerConnectionAdmission::Reject => {
-                debug!(
-                    ?origin,
-                    ?preferred_origin,
-                    conn_id,
-                    peer = %peer_id.fmt_short(),
-                    "close redundant gossip connection"
-                );
-                conn.close(0u32.into(), b"redundant gossip connection");
-                return self
-                    .active_connection(peer_id)
-                    .ok_or_else(|| e!(Error::ConnectionRejected));
             }
         };
 
@@ -949,7 +933,17 @@ impl Actor {
                 Instant::now(),
             );
         }
-        Ok(activated)
+        // Rejoining may retire an overloaded peer synchronously, before its
+        // admission record is published. Never acknowledge that closed handoff.
+        if activated.close_reason().is_none()
+            && matches!(self.peers.get(&peer_id).map(|state| &state.connection),
+                Some(PeerConnectionState::Active { active_conn_id, .. })
+                if *active_conn_id == conn_id)
+        {
+            Ok(activated)
+        } else {
+            Err(e!(Error::ConnectionRejected))
+        }
     }
 
     #[tracing::instrument(name = "conn", skip_all, fields(peer = %peer_id.fmt_short()))]
@@ -976,6 +970,7 @@ impl Actor {
                 // The network actor owns the sender lifecycle. Remove the matching
                 // generation here even if the protocol state already observed an
                 // earlier disconnect and therefore emits no second DisconnectPeer.
+                self.close_peer_connections(peer_id);
                 let preserve_reservation = self
                     .peers
                     .get_mut(&peer_id)
@@ -988,15 +983,45 @@ impl Actor {
                     debug!("old connection closed during external handoff");
                     return;
                 }
-                self.peers.remove(&peer_id);
+                let pending_joins = self
+                    .peers
+                    .remove(&peer_id)
+                    .map(|state| state.pending_join_topics)
+                    .unwrap_or_default();
                 debug!("active send connection closed, mark peer as disconnected");
                 self.handle_in_event(InEvent::PeerDisconnected(peer_id), Instant::now());
+                // Retry only an unacknowledged Join, not historical neighbors or
+                // old payloads. A failed dial stays idle until another intent.
+                self.rejoin_topics(peer_id, pending_joins);
             }
             PeerConnectionClose::Other {
                 remaining_connections,
             } => debug!("remaining {remaining_connections} other connections"),
             PeerConnectionClose::AlreadyDisconnected => {
                 debug!("peer already marked as disconnected");
+            }
+        }
+    }
+
+    fn close_peer_connections(&self, peer_id: EndpointId) {
+        if let Some(PeerState {
+            connection: PeerConnectionState::Active { active_conn_id, other_conns, .. },
+            ..
+        }) = self.peers.get(&peer_id) {
+            for conn_id in std::iter::once(active_conn_id).chain(other_conns) {
+                self.connections.remove(conn_id);
+            }
+        }
+    }
+
+    fn rejoin_topics(&mut self, peer_id: EndpointId, topics: BTreeSet<TopicId>) {
+        let now = Instant::now();
+        for topic in topics {
+            if self.topics.get(&topic).is_some_and(TopicState::still_needed) {
+                self.handle_in_event(
+                    InEvent::Command(topic, ProtoCommand::Join(vec![peer_id])),
+                    now,
+                );
             }
         }
     }
@@ -1082,7 +1107,7 @@ impl Actor {
             debug!(?event, "handle in_event");
         };
         let mut out: VecDeque<_> = self.state.handle(event, now, Some(&self.metrics)).collect();
-        let mut reconnects = HashSet::new();
+        let mut reconnects = HashMap::new();
         while let Some(event) = out.pop_front() {
             if matches!(event, OutEvent::ScheduleTimer(_, _)) {
                 trace!(?event, "handle out_event");
@@ -1118,9 +1143,7 @@ impl Actor {
                             } = &state.connection
                             {
                                 for conn_id in std::iter::once(active_conn_id).chain(other_conns) {
-                                    if let Some(conn) = self.connections.get(conn_id) {
-                                        conn.close(0u32.into(), b"gossip control queue full");
-                                    }
+                                    self.connections.remove(conn_id);
                                 }
                             }
                             if !state.preserve_external_reservation_after_disconnect() {
@@ -1140,7 +1163,13 @@ impl Actor {
                             debug!(peer = %peer_id.fmt_short(), "start to dial");
                             self.dialer.queue_dial(peer_id, self.alpn.clone());
                         }
-                        PeerSendOutcome::ReconnectQueued => {
+                        PeerSendOutcome::ReconnectQueued { retired_connections } => {
+                            // try_send observes closure atomically with its
+                            // Active -> Pending transition; retain every reader
+                            // id until the owner has closed it.
+                            for conn_id in retired_connections {
+                                self.connections.remove(&conn_id);
+                            }
                             if !state.external_reservations.is_empty() {
                                 // This is the same physical closure observed by
                                 // connection_tasks. The outstanding handoff still
@@ -1152,7 +1181,7 @@ impl Actor {
                                 peer = %peer_id.fmt_short(),
                                 "connection send loop terminated; retire protocol connection",
                             );
-                            reconnects.insert(peer_id);
+                            reconnects.insert(peer_id, state.pending_join_topics.clone());
                             // The remaining outputs were produced before the
                             // disconnect. They must not repopulate the old queue.
                             out.retain(|event| {
@@ -1223,8 +1252,10 @@ impl Actor {
                     self.timers.insert(now + delay, timer);
                 }
                 OutEvent::DisconnectPeer(peer_id) => {
-                    // signal disconnection by dropping the senders to the connection
+                    // Writer handoff retains readers. Only retiring the logical
+                    // peer closes every registered physical connection.
                     debug!(peer=%peer_id.fmt_short(), "gossip state indicates disconnect: drop peer");
+                    self.close_peer_connections(peer_id);
                     let preserve_reservation = self
                         .peers
                         .get_mut(&peer_id)
@@ -1250,7 +1281,7 @@ impl Actor {
                 },
             }
         }
-        for peer_id in reconnects {
+        for (peer_id, pending_joins) in reconnects {
             // An established peer is removed by DisconnectPeer above. A failed
             // first Join has no membership to retire: retain that pending intent
             // and its original dial ownership until it can establish a link.
@@ -1262,6 +1293,8 @@ impl Actor {
                 })
             ) {
                 self.dialer.queue_dial(peer_id, self.alpn.clone());
+            } else if !self.peers.contains_key(&peer_id) {
+                self.rejoin_topics(peer_id, pending_joins);
             }
         }
     }
@@ -1303,25 +1336,15 @@ impl Actor {
                     // The old neighbor was retained only for the handoff. Its
                     // failure ends that generation: raw data alone cannot rebuild
                     // the remote membership. Reuse the protocol's Join operation.
+                    self.close_peer_connections(peer_id);
                     self.peers.remove(&peer_id);
                     let now = Instant::now();
                     self.handle_in_event(InEvent::PeerDisconnected(peer_id), now);
-                    for topic in topics {
-                        if !self
-                            .topics
-                            .get(&topic)
-                            .is_some_and(TopicState::still_needed)
-                        {
-                            continue;
-                        }
-                        self.handle_in_event(
-                            InEvent::Command(topic, ProtoCommand::Join(vec![peer_id])),
-                            now,
-                        );
-                    }
+                    self.rejoin_topics(peer_id, topics);
                 }
             }
             ExternalConnectionRelease::Remove => {
+                self.close_peer_connections(peer_id);
                 self.peers.remove(&peer_id);
                 self.handle_in_event(InEvent::PeerDisconnected(peer_id), Instant::now());
             }
@@ -1353,8 +1376,7 @@ enum PeerConnectionState {
         principal: PublicKey,
         active_send_tx: mpsc::Sender<ProtoMessage>,
         active_conn_id: ConnId,
-        active_origin: ConnOrigin,
-        // Registered receive connections retained until sender handoff finishes.
+        // Registered readers retained until physical closure or peer retirement.
         other_conns: Vec<ConnId>,
     },
 }
@@ -1365,14 +1387,14 @@ enum DialOwnership {
     Actor,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PeerSendOutcome {
     Sent,
     DroppedData,
     BackpressuredControl,
     Queued,
     DialQueued,
-    ReconnectQueued,
+    ReconnectQueued { retired_connections: Vec<ConnId> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1386,7 +1408,6 @@ enum PeerConnectionClose {
 enum PeerConnectionAdmission {
     Activate { queue: Vec<ProtoMessage> },
     AlreadyActive,
-    Reject,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1399,7 +1420,7 @@ enum ExternalConnectionRelease {
 impl PeerState {
     fn send_or_queue(&mut self, message: ProtoMessage) -> PeerSendOutcome {
         match &mut self.connection {
-            PeerConnectionState::Active { active_send_tx, .. } => {
+            PeerConnectionState::Active { active_send_tx, active_conn_id, other_conns, .. } => {
                 match active_send_tx.try_send(message) {
                     Ok(()) => PeerSendOutcome::Sent,
                     Err(mpsc::error::TrySendError::Full(message)) => match message.kind() {
@@ -1407,6 +1428,8 @@ impl PeerState {
                         MessageKind::Control => PeerSendOutcome::BackpressuredControl,
                     },
                     Err(mpsc::error::TrySendError::Closed(message)) => {
+                        let mut retired_connections = std::mem::take(other_conns);
+                        retired_connections.push(*active_conn_id);
                         self.connection = PeerConnectionState::Pending {
                             queue: vec![message],
                             dial_ownership: if self.external_reservations.is_empty() {
@@ -1415,7 +1438,7 @@ impl PeerState {
                                 DialOwnership::Idle
                             },
                         };
-                        PeerSendOutcome::ReconnectQueued
+                        PeerSendOutcome::ReconnectQueued { retired_connections }
                     }
                 }
             }
@@ -1506,8 +1529,6 @@ impl PeerState {
         &mut self,
         send_tx: mpsc::Sender<ProtoMessage>,
         conn_id: ConnId,
-        origin: ConnOrigin,
-        preferred_origin: ConnOrigin,
         principal: PublicKey,
     ) -> PeerConnectionAdmission {
         match &mut self.connection {
@@ -1517,7 +1538,6 @@ impl PeerState {
                     principal,
                     active_send_tx: send_tx,
                     active_conn_id: conn_id,
-                    active_origin: origin,
                     other_conns: Vec::new(),
                 };
                 PeerConnectionAdmission::Activate { queue }
@@ -1525,25 +1545,18 @@ impl PeerState {
             PeerConnectionState::Active {
                 active_send_tx,
                 active_conn_id,
-                active_origin,
                 other_conns,
                 ..
             } => {
                 if *active_conn_id == conn_id {
                     return PeerConnectionAdmission::AlreadyActive;
                 }
-                if !active_send_tx.is_closed()
-                    && *active_origin == preferred_origin
-                    && origin != preferred_origin
-                {
-                    return PeerConnectionAdmission::Reject;
-                }
-                // Both peers prefer the connection initiated by the endpoint with the lower id.
-                // A newer connection with that same origin may replace a stale generation.
+                // A fully authenticated replacement must not wait for a stale
+                // connection to time out after the remote process restarts.
+                // Its predecessor may still carry the remote writer's frames.
                 other_conns.push(*active_conn_id);
                 *active_send_tx = send_tx;
                 *active_conn_id = conn_id;
-                *active_origin = origin;
                 PeerConnectionAdmission::Activate { queue: Vec::new() }
             }
         }
@@ -1659,13 +1672,17 @@ async fn connection_loop(
 
     let send_fut = send_loop.run(queue).instrument(error_span!("send"));
     let recv_fut = recv_loop.run().instrument(error_span!("recv"));
+    tokio::pin!(recv_fut);
 
     tokio::select! {
         biased;
         res = send_fut => {
             res?;
+            // Replacing our writer does not retire the peer's writer. Keep
+            // receiving until a physical failure or explicit peer retirement.
+            recv_fut.await?;
         }
-        res = recv_fut => {
+        res = &mut recv_fut => {
             res?;
         }
     }
@@ -1932,14 +1949,13 @@ pub(crate) mod tests {
                 principal: SecretKey::from_bytes(&[2u8; 32]).public(),
                 active_send_tx,
                 active_conn_id: 7,
-                active_origin: ConnOrigin::Dial,
                 other_conns: Vec::new(),
             },
         };
 
         let outcome = state.send_or_queue(test_proto_message());
 
-        assert_eq!(outcome, PeerSendOutcome::ReconnectQueued);
+        assert_eq!(outcome, PeerSendOutcome::ReconnectQueued { retired_connections: vec![7] });
         let PeerConnectionState::Pending { queue, .. } = state.connection else {
             panic!("a closed active sender must transition back to pending");
         };
@@ -2053,81 +2069,41 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn peer_state_converges_on_preferred_origin_and_accepts_new_generation() {
+    fn peer_state_accepts_new_generation_and_retains_previous_readers() {
         let (active_send_tx, _active_send_rx) = mpsc::channel(1);
+        let principal = SecretKey::from_bytes(&[2u8; 32]).public();
         let mut state = PeerState {
             external_reservations: HashSet::new(),
             pending_join_topics: BTreeSet::new(),
             connection: PeerConnectionState::Active {
-                principal: SecretKey::from_bytes(&[2u8; 32]).public(),
+                principal,
                 active_send_tx,
                 active_conn_id: 7,
-                active_origin: ConnOrigin::Accept,
                 other_conns: Vec::new(),
             },
         };
-        let (preferred_send_tx, _preferred_send_rx) = mpsc::channel(1);
-
-        assert!(matches!(
-            state.admit_conn(preferred_send_tx, 8, ConnOrigin::Dial, ConnOrigin::Dial, SecretKey::from_bytes(&[2u8; 32]).public()),
-            PeerConnectionAdmission::Activate { queue } if queue.is_empty()
-        ));
-        let PeerConnectionState::Active {
-            active_conn_id,
-            active_origin,
-            other_conns,
-            ..
-        } = &state.connection
-        else {
-            panic!("the preferred connection must become active");
-        };
-        assert_eq!(*active_conn_id, 8);
-        assert_eq!(*active_origin, ConnOrigin::Dial);
-        assert_eq!(other_conns, &[7]);
-
-        let (redundant_send_tx, _redundant_send_rx) = mpsc::channel(1);
-        assert!(matches!(
-            state.admit_conn(
-                redundant_send_tx,
-                9,
-                ConnOrigin::Accept,
-                ConnOrigin::Dial,
-                SecretKey::from_bytes(&[2u8; 32]).public()
-            ),
-            PeerConnectionAdmission::Reject
-        ));
-        let (duplicate_send_tx, _duplicate_send_rx) = mpsc::channel(1);
-        assert!(matches!(
-            state.admit_conn(
-                duplicate_send_tx,
-                8,
-                ConnOrigin::Dial,
-                ConnOrigin::Dial,
-                SecretKey::from_bytes(&[2u8; 32]).public()
-            ),
-            PeerConnectionAdmission::AlreadyActive
-        ));
-
-        let (restart_send_tx, _restart_send_rx) = mpsc::channel(1);
-        assert!(matches!(
-            state.admit_conn(restart_send_tx, 10, ConnOrigin::Dial, ConnOrigin::Dial, SecretKey::from_bytes(&[2u8; 32]).public()),
-            PeerConnectionAdmission::Activate { queue } if queue.is_empty()
-        ));
-        let PeerConnectionState::Active {
-            active_conn_id,
-            active_origin,
-            ..
-        } = state.connection
-        else {
-            panic!("a newer preferred-origin generation must remain active");
+        for conn_id in [8, 9, 10] {
+            let (send_tx, _send_rx) = mpsc::channel(1);
+            assert!(matches!(
+                state.admit_conn(send_tx, conn_id, principal),
+                PeerConnectionAdmission::Activate { queue } if queue.is_empty()
+            ));
+            let (duplicate_send_tx, _duplicate_send_rx) = mpsc::channel(1);
+            assert!(matches!(
+                state.admit_conn(duplicate_send_tx, conn_id, principal),
+                PeerConnectionAdmission::AlreadyActive
+            ));
+        }
+        let PeerConnectionState::Active { active_conn_id, other_conns, .. } = state.connection else {
+            panic!("the newest authenticated connection must remain active");
         };
         assert_eq!(active_conn_id, 10);
-        assert_eq!(active_origin, ConnOrigin::Dial);
+        assert_eq!(other_conns, [7, 8, 9]);
     }
 
     #[tokio::test]
     #[traced_test]
-    async fn connection_loop_reaps_when_send_channel_closes() -> Result {
+    async fn connection_loop_retains_reader_until_physical_retirement() -> Result {
         let rng = &mut rand::rngs::ChaCha12Rng::seed_from_u64(1);
         let (relay_map, relay_url, _guard) = iroh::test_utils::run_relay_server().await.unwrap();
         let ep1 = create_endpoint(rng, relay_map.clone(), None).await?;
@@ -2156,23 +2132,25 @@ pub(crate) mod tests {
         drop(send_tx);
         let (in_event_tx, _in_event_rx) = mpsc::channel(IN_EVENT_CAP);
 
-        let result = timeout(
-            Duration::from_secs(5),
-            connection_loop(
-                ep2_id,
-                conn.clone(),
-                ConnOrigin::Dial,
-                send_rx,
-                in_event_tx,
-                1024,
-                Vec::new(),
-            ),
-        )
-        .await;
-
-        conn.close(0u32.into(), b"test complete");
-        accept_task.abort();
-        result.expect("connection loop must finish after the send channel closes")?;
+        let mut connection_task = task::spawn(connection_loop(
+            ep2_id,
+            conn.clone(),
+            ConnOrigin::Dial,
+            send_rx,
+            in_event_tx,
+            1024,
+            Vec::new(),
+        ));
+        assert!(
+            timeout(Duration::from_millis(100), &mut connection_task).await.is_err(),
+            "retiring only our writer must retain the remote writer's reader"
+        );
+        conn.close(0u32.into(), b"peer retired");
+        timeout(Duration::from_secs(5), connection_task)
+            .await
+            .expect("physical retirement must reap the retained reader")
+            .expect("connection task must not panic")?;
+        accept_task.await.expect("remote connection should close");
         Ok(())
     }
 
@@ -2186,7 +2164,6 @@ pub(crate) mod tests {
                 principal: SecretKey::from_bytes(&[2u8; 32]).public(),
                 active_send_tx,
                 active_conn_id: 7,
-                active_origin: ConnOrigin::Dial,
                 other_conns: vec![5],
             },
         };
