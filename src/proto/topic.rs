@@ -114,6 +114,7 @@ impl<PI> Message<PI> {
     }
 
     /// Whether this frame carries an explicit request to join this peer.
+    #[cfg(feature = "net")]
     pub(crate) fn is_join(&self) -> bool {
         matches!(self, Message::Swarm(hyparview::Message::Join(_)))
     }
