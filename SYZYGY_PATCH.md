@@ -299,3 +299,34 @@ loops are reaped, and stale completion cannot clear a newer sender. Then remove
 the Cargo patch and Docker path copy, update the lockfile, confirm `cargo tree`
 points to the registry release, and rerun the contract tests, 30-iteration
 restart probe, and 41-step commercial-role E2E.
+
+### Broadcast payload budget (2026-11-30)
+
+The consumer's encrypted image announcement was 4068 bytes, below its assumed
+4096-byte application limit. The network writer adds the Gossip envelope and
+closed both directions with `message too large`. The first direction was later
+recovered through history catch-up, hiding the live-broadcast failure.
+
+`proto::max_broadcast_payload_size` exposes the codec-owned inclusive content
+budget for a configured frame limit. It sizes the actual `topic::Message`, the
+largest forwarding round, and postcard's byte-length prefix. TopicId belongs to
+a separate stream header. The writer's strict frame comparison and the 4096-byte
+transport ceiling stay unchanged. The consumer uses this function for header
+fitting and Native/Linked admission instead of copying private serialization
+layout into its domain. The helper allocates no payload and handles varint
+boundaries by monotonic search. Validation remains in the patch's existing
+`proto/plumtree/test/` layout and the consumer's real bidirectional image journey.
+
+The sizing approach is also present in the official `max_gossip_size` source:
+https://docs.rs/iroh-gossip/latest/src/iroh_gossip/proto/plumtree.rs.html
+No unrelated upstream protocol or lifecycle changes are imported. Remove this
+addition when the selected upstream release exposes the equivalent sizing
+contract with the same wire framing and the consumer can call it directly.
+
+Validation: the independent codec boundary case passes; standalone all-targets,
+all-features clippy with `-D warnings` and a no-default-features library check
+pass. The consumer's original image-preview fitting case and real ProPc/FreePhone
+bidirectional pending/download/byte-equality journey both pass. Its wire log now
+contains both `Received` events with no `message too large`, at the original
+4096-byte frame ceiling and original 8/15-second deadlines. Evidence is in the
+parent `e2e/artifacts/pair-ack-recovery-20261129/gossip-*-8.log` files.

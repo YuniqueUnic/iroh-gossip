@@ -196,6 +196,44 @@ pub enum Scope {
     Neighbors,
 }
 
+/// Largest broadcast content that fits the configured frame limit at every hop.
+///
+/// The network writer encodes a `topic::Message` per frame; the topic ID has its
+/// own stream header. Account for the largest forwarding round and the actual
+/// postcard byte-length prefix. The writer requires a frame strictly smaller
+/// than its limit. The returned content length is inclusive.
+///
+/// # Panics
+/// Panics below [`super::MIN_MAX_MESSAGE_SIZE`], as does protocol configuration.
+pub fn max_broadcast_payload_size(max_message_size: usize, scope: Scope) -> usize {
+    assert!(max_message_size >= super::MIN_MAX_MESSAGE_SIZE);
+    let scope = match scope {
+        Scope::Swarm => DeliveryScope::Swarm(Round(u16::MAX)),
+        Scope::Neighbors => DeliveryScope::Neighbors,
+    };
+    let empty = super::topic::Message::<[u8; 32]>::Gossip(Message::Gossip(Gossip {
+        id: MessageId([0; 32]),
+        content: Bytes::new(),
+        scope,
+    }));
+    let empty_size = postcard::experimental::serialized_size(&empty).expect("gossip frame encodes");
+    let empty_prefix = postcard::experimental::serialized_size(&0usize).expect("length encodes");
+    let fixed_size = empty_size - empty_prefix;
+    let mut lower = 0;
+    let mut upper = max_message_size - empty_size - 1;
+    while lower < upper {
+        let content_len = lower + (upper - lower) / 2 + 1;
+        let prefix = postcard::experimental::serialized_size(&content_len).expect("length encodes");
+        let available = max_message_size - fixed_size - prefix - 1;
+        if content_len <= available {
+            lower = content_len;
+        } else {
+            upper = content_len - 1;
+        }
+    }
+    lower
+}
+
 impl Gossip {
     /// Get a clone of this `Gossip` message and increase the delivery round by 1.
     pub fn next_round(&self) -> Option<Gossip> {
@@ -742,6 +780,7 @@ impl<PI: PeerIdentity> State<PI> {
 mod test {
     use super::*;
 
+    mod budget;
     mod disconnect;
     #[test]
     fn optimize_tree() {
